@@ -57,16 +57,55 @@ write_fcoemon_cfg() {
     fi
 }
 
+verify_cmd_in_path()
+{
+    local OLDIFS=$IFS
+    local cmd="$1"
+    IFS=:
+    set -- $PATH
+    IFS="$OLDIFS"
+    for p in $@; do
+	[ -x $p/$cmd ] && return 0
+    done
+    return 1
+}
+
 if [ "$netdriver" = "bnx2x" ]; then
-    # If driver is bnx2x, do not use /sys/module/fcoe/parameters/create but fipvlan
-    modprobe 8021q
+    info "Handling bnx2x driver"
+
+    # If driver is bnx2xfc, do not use /sys/module/fcoe/parameters/create but fipvlan
+
+    for cmd in ip modprobe dcbtool fipvlan; do
+	verify_cmd_in_path $cmd || \
+	    { echo "error: required command not found: $cmd" 1>&2; exit 1; }
+    done
+
+    modprobe 8021q || { echo "error: failed to load 8021q module" 1>&2; exit 1; }
     udevadm settle --timeout=30
-    # Sleep for 13 s to allow dcb negotiation
-    sleep 13
+
+    # Wait for the interface (30 seconds max)
+    for i in {1..30}; do
+        ip link show "$netif" >&/dev/null && break
+        sleep 1
+    done
+    # Fail gracefully if the interface never appeared
+    ip link show "$netif" >&/dev/null || \
+	{ echo "error: link not ready: $netif" 1>&2; exit 1; }
+
+    # Wait for DCB readiness (30 seconds max)
+    for i in {1..30}; do
+        dcbtool gc "$netif" dcb |& grep -qi "state.*on" && break
+        sleep 1
+    done
+    # Fail gracefully in case of DCB not being ready
+    dcbtool gc "$netif" dcb |& grep -qi "state.*on" || \
+	{ echo "error: DCB not ready" 1>&2; exit 1; }
+
     fipvlan "$netif" -c -s
     need_shutdown
-    exit
+    exit 0
 fi
+
 if [ "$dcb" = "dcb" ]; then
     # wait for lldpad to be ready
     i=0
@@ -100,6 +139,7 @@ if [ "$dcb" = "dcb" ]; then
 
     sleep 1
 fi
+
 write_fcoemon_cfg
 fcoemon $syslogopt
 
